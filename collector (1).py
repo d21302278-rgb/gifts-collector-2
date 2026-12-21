@@ -1,15 +1,6 @@
-"""
-Коллектор внутреннего маркета Telegram-подарков (юзербот, Kurigram).
-События: только listing (с пометкой crafted=True, если подарок скрафчен).
-Burned убран.
-
-pip install kurigram tgcrypto
-Переменные окружения: API_ID, API_HASH, FEED_KEY, (опц.) PORT, HOST
-"""
-import asyncio, json, os, threading, time
+import asyncio, builtins, json, os, threading, time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import urlparse, parse_qs
-
 from pyrogram import Client
 from pyrogram.errors import FloodWait
 from pyrogram.raw import functions
@@ -17,18 +8,28 @@ from pyrogram.raw import functions
 API_ID = int(os.environ["API_ID"])
 API_HASH = os.environ["API_HASH"]
 SECRET = os.environ.get("FEED_KEY", "change_me")
-HOST = os.environ.get("HOST", "127.0.0.1")   # за Caddy слушаем только localhost
+HOST = os.environ.get("HOST", "0.0.0.0")
 PORT = int(os.environ.get("PORT", "8080"))
 POLL_SEC = 30
 PER_GIFT_PAUSE = 0.4
 
 events = []
-# seq на основе времени: после рестарта номера не откатываются назад
 seq = int(time.time()) * 1000
-seen_price = {}          # slug -> последняя виденная цена
-ready = False            # первый круг молчим, чтобы не слать всю историю
+seen_price = {}
+ready = False
+logged_in = False
+CURRENT_SESSION = None
 lock = threading.Lock()
 
+input_queue = []
+input_cond = threading.Condition()
+
+def fake_input(prompt=""):
+    print("WAIT_INPUT:", prompt, flush=True)
+    with input_cond:
+        while not input_queue:
+            input_cond.wait()
+        return input_queue.pop(0)
 
 def push(ev):
     global seq
@@ -38,10 +39,9 @@ def push(ev):
         events.append(ev)
         del events[:-2000]
 
-
 def attrs_of(g):
     out = {"model": "", "bg": "", "symbol": ""}
-    for a in g.attributes:
+    for a in (g.attributes or []):
         n = type(a).__name__
         if n == "StarGiftAttributeModel":
             out["model"] = a.name
@@ -51,13 +51,11 @@ def attrs_of(g):
             out["symbol"] = a.name
     return out
 
-
 def price_of(g):
-    ra = getattr(g, "resell_amount", None)       # новые слои
+    ra = getattr(g, "resell_amount", None)
     if ra:
         return float(getattr(ra[0], "amount", 0))
-    return float(getattr(g, "resell_stars", 0) or 0)  # старые слои
-
+    return float(getattr(g, "resell_stars", 0) or 0)
 
 def to_event(g):
     a = attrs_of(g)
@@ -73,13 +71,11 @@ def to_event(g):
         "link": f"https://t.me/nft/{g.slug}",
     }
 
-
 async def base_gift_ids(app):
     r = await app.invoke(functions.payments.GetStarGifts(hash=0))
     return [g.id for g in r.gifts
             if getattr(g, "upgrade_stars", None) is not None
             or getattr(g, "availability_issued", 0)]
-
 
 async def scan_market(app, gift_ids):
     for gid in gift_ids:
@@ -91,7 +87,6 @@ async def scan_market(app, gift_ids):
             continue
         except Exception:
             continue
-        # без sort_*: сверху те, у кого цена менялась последней -> новые листинги
         for g in r.gifts:
             p = price_of(g)
             if seen_price.get(g.slug) != p:
@@ -100,36 +95,63 @@ async def scan_market(app, gift_ids):
                     push(to_event(g))
         await asyncio.sleep(PER_GIFT_PAUSE)
 
-
 async def main():
-    global ready
-    app = Client("gifts_collector", api_id=API_ID, api_hash=API_HASH)
+    global ready, logged_in, CURRENT_SESSION
+    session_string = os.environ.get("SESSION_STRING")
+    if session_string:
+        app = Client("gifts_collector", api_id=API_ID, api_hash=API_HASH, session_string=session_string)
+    else:
+        app = Client("gifts_collector", api_id=API_ID, api_hash=API_HASH, in_memory=True)
+        builtins.input = fake_input
+
     await app.start()
+    logged_in = True
+
+    if not session_string:
+        CURRENT_SESSION = await app.export_session_string()
+        print("SESSION_STRING_READY", flush=True)
+
     ids = await base_gift_ids(app)
     print("базовых подарков:", len(ids), flush=True)
-    await scan_market(app, ids)      # первый круг: только запоминаем
+    await scan_market(app, ids)
     ready = True
     print("старт мониторинга", flush=True)
+
     while True:
         t = time.time()
         await scan_market(app, ids)
         await asyncio.sleep(max(1, POLL_SEC - (time.time() - t)))
 
-
 class H(BaseHTTPRequestHandler):
     def do_GET(self):
         u = urlparse(self.path)
         q = parse_qs(u.query)
-        if u.path != "/feed" or q.get("key", [""])[0] != SECRET:
+        if q.get("key", [""])[0] != SECRET:
             self.send_response(403); self.end_headers(); return
-        try:
-            since = int(q.get("since", ["0"])[0])
-        except ValueError:
-            since = 0
-        with lock:
-            batch = [e for e in events if e["seq"] > since][:200]
-            data = {"head": seq, "events": batch}   # head = текущий конец ленты
-        body = json.dumps(data).encode()
+
+        res = {"ok": True}
+        if u.path == "/feed":
+            try:
+                since = int(q.get("since", ["0"])[0])
+            except ValueError:
+                since = 0
+            with lock:
+                batch = [e for e in events if e["seq"] > since][:200]
+                res = {"head": seq, "events": batch, "ready": ready, "logged_in": logged_in}
+        elif u.path == "/set_input":
+            val = q.get("val", [""])[0]
+            with input_cond:
+                input_queue.append(val)
+                input_cond.notify()
+            res = {"ok": True, "queued": val[:3] + "..."}
+        elif u.path == "/session":
+            res = {"session": CURRENT_SESSION}
+        elif u.path == "/status":
+            res = {"logged_in": logged_in, "ready": ready, "queue": len(input_queue), "events": len(events)}
+        else:
+            self.send_response(404); self.end_headers(); return
+
+        body = json.dumps(res).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.end_headers()
@@ -138,8 +160,6 @@ class H(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
-
 if __name__ == "__main__":
-    threading.Thread(target=lambda: HTTPServer((HOST, PORT), H).serve_forever(),
-                     daemon=True).start()
+    threading.Thread(target=lambda: HTTPServer((HOST, PORT), H).serve_forever(), daemon=True).start()
     asyncio.run(main())
